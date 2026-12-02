@@ -40,6 +40,7 @@ function makeEnv(opts = {}) {
   const logs = [];
   let persisted = 0;
   let locked = Promise.resolve();
+  const env = { lastRun: Promise.resolve() };
 
   const sync = createDropboxSync({
     appKey: opts.appKey === undefined ? "7zp5vzuq541dybr" : opts.appKey,
@@ -50,6 +51,7 @@ function makeEnv(opts = {}) {
     lock: (name, fn) => {
       const run = locked.then(fn, fn);
       locked = run.catch(() => {});
+      env.lastRun = run;
       return run;
     },
     now: clock.now,
@@ -69,7 +71,9 @@ function makeEnv(opts = {}) {
     await sync.finishConnect("TESTCODE");
   }
 
-  return { sync, dbx, fs, storage, session, events, sleeps, logs, clock, timers, signIn, get persisted() { return persisted; } };
+  Object.assign(env, { sync, dbx, fs, storage, session, events, sleeps, logs, clock, timers, signIn });
+  Object.defineProperty(env, "persisted", { get: () => persisted });
+  return env;
 }
 
 module.exports = { makeEnv, memStorage };

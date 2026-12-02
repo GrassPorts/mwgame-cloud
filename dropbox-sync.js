@@ -10,6 +10,11 @@
   var CONTENT = "https://content.dropboxapi.com/2/";
   var REFRESH_MARGIN_MS = 300000;
   var MAX_ATTEMPTS = 6;
+  var DEBOUNCE_MS = 10000;
+  var MAX_UPLOAD = 150 * 1024 * 1024;
+  var SAVES_DIR = "/userdata/data-home/openmw/saves";
+  var REMOTE_ROOT = "/saves";
+  var LOCK = "omw-dbx-sync";
   var K_AUTH = "omw_dbx_auth",
     K_MANIFEST = "omw_dbx_manifest",
     K_PKCE = "omw_dbx_pkce";
@@ -197,7 +202,196 @@
       throw new Error(path + ": gave up after " + MAX_ATTEMPTS + " attempts");
     }
 
+    // ---- sync engine -------------------------------------------------------------------------
+    var savesDir = deps.savesDir || SAVES_DIR;
+    var debounceTimer = null;
+
+    function getManifest() {
+      return readJson(deps.storage, K_MANIFEST, {});
+    }
+    function saveManifest(m) {
+      writeJson(deps.storage, K_MANIFEST, m);
+    }
+
+    function walkLocal() {
+      var fs = deps.fs,
+        out = {};
+      if (!fs || !fs.analyzePath(savesDir).exists) return out;
+      (function walk(dir, rel) {
+        fs.readdir(dir).forEach(function (name) {
+          if (name === "." || name === "..") return;
+          var p = dir + "/" + name,
+            st = fs.stat(p),
+            r = rel ? rel + "/" + name : name;
+          if (fs.isDir(st.mode)) walk(p, r);
+          else out[r] = { mtime: st.mtime.getTime(), size: st.size };
+        });
+      })(savesDir, "");
+      return out;
+    }
+
+    async function listRemote() {
+      var out = {},
+        r = await call("rpc", "files/list_folder", { json: { path: REMOTE_ROOT, recursive: true } });
+      if (r.status === 409) return out; // nothing uploaded yet
+      for (;;) {
+        if (!r.ok) throw new Error("list_folder HTTP " + r.status);
+        var b = await r.json();
+        b.entries.forEach(function (e) {
+          if (e[".tag"] !== "file") return;
+          out[e.path_display.slice(REMOTE_ROOT.length + 1)] = {
+            clientModified: Date.parse(e.client_modified),
+            size: e.size,
+            hash: e.content_hash,
+          };
+        });
+        if (!b.has_more) return out;
+        r = await call("rpc", "files/list_folder/continue", { json: { cursor: b.cursor } });
+      }
+    }
+
+    async function download(rel, manifest) {
+      var r = await call("content", "files/download", { arg: { path: REMOTE_ROOT + "/" + rel } });
+      if (!r.ok) throw new Error("download " + rel + ": HTTP " + r.status);
+      var meta = JSON.parse(r.headers.get("Dropbox-API-Result"));
+      var bytes = new Uint8Array(await r.arrayBuffer());
+      var p = savesDir + "/" + rel,
+        cm = Date.parse(meta.client_modified);
+      deps.fs.mkdirTree(p.slice(0, p.lastIndexOf("/")));
+      deps.fs.writeFile(p, bytes);
+      deps.fs.utime(p, cm, cm);
+      manifest[rel] = { mtime: cm, size: bytes.length, hash: meta.content_hash };
+      saveManifest(manifest);
+    }
+
+    async function upload(rel, l, manifest) {
+      if (l.size > MAX_UPLOAD) {
+        log("skipping " + rel + ": too big (" + l.size + " bytes)");
+        return false;
+      }
+      var bytes = deps.fs.readFile(savesDir + "/" + rel);
+      var r = await call("content", "files/upload", {
+        arg: { path: REMOTE_ROOT + "/" + rel, mode: "overwrite", client_modified: Core.isoSec(l.mtime), mute: true },
+        body: bytes,
+      });
+      if (!r.ok) throw new Error("upload " + rel + ": HTTP " + r.status);
+      var meta = await r.json();
+      manifest[rel] = { mtime: l.mtime, size: l.size, hash: meta.content_hash };
+      saveManifest(manifest);
+      return true;
+    }
+
+    function applyAdopt(manifest, adopt) {
+      var any = false;
+      Object.keys(adopt).forEach(function (k) {
+        manifest[k] = adopt[k];
+        any = true;
+      });
+      if (any) saveManifest(manifest);
+    }
+
+    function failed(e) {
+      if (e && e.name === "Disconnected") return;
+      log(String(e && e.message ? e.message : e));
+      setState("error", String(e && e.message ? e.message : e));
+    }
+
+    async function runPull() {
+      setState("syncing");
+      var manifest = getManifest();
+      var plan = Core.planSync(walkLocal(), await listRemote(), manifest);
+      applyAdopt(manifest, plan.adopt);
+      for (var i = 0; i < plan.download.length; i++) await download(plan.download[i], manifest);
+      if (plan.download.length) deps.persist();
+      if (plan.upload.length) armDebounce();
+      lastSync = deps.now();
+      setState("idle");
+      return plan.download.length;
+    }
+
+    async function runPush() {
+      setState("syncing");
+      var manifest = getManifest();
+      var local = walkLocal();
+      var plan = Core.planSync(local, await listRemote(), manifest);
+      applyAdopt(manifest, plan.adopt);
+      var n = 0;
+      for (var i = 0; i < plan.upload.length; i++)
+        if (await upload(plan.upload[i], local[plan.upload[i]], manifest)) n++;
+      lastSync = deps.now();
+      setState("idle");
+      return n;
+    }
+
+    // Resolves within timeoutMs at the latest; a pull still running then keeps going in the
+    // background and reports {type: "arrived"} if it brought saves in. Never rejects.
+    function pull(timeoutMs) {
+      if (!isSignedIn()) return Promise.resolve({ done: true, downloaded: 0 });
+      var late = false;
+      var run = deps.lock(LOCK, runPull).then(
+        function (n) {
+          if (late && n > 0) emit({ type: "arrived", count: n });
+          return { done: true, downloaded: n };
+        },
+        function (e) {
+          failed(e);
+          return { done: false, downloaded: 0 };
+        },
+      );
+      if (!(timeoutMs < Infinity)) return run;
+      return new Promise(function (resolve) {
+        var t = deps.setTimeout(function () {
+          late = true;
+          resolve({ done: false, downloaded: 0 });
+        }, timeoutMs);
+        run.then(function (res) {
+          if (late) return;
+          deps.clearTimeout(t);
+          resolve(res);
+        });
+      });
+    }
+
+    function push() {
+      if (!isSignedIn()) return Promise.resolve({ uploaded: 0 });
+      return deps.lock(LOCK, runPush).then(
+        function (n) {
+          return { uploaded: n };
+        },
+        function (e) {
+          failed(e);
+          return { uploaded: 0 };
+        },
+      );
+    }
+
+    function cancelDebounce() {
+      if (debounceTimer != null) deps.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    function armDebounce() {
+      cancelDebounce();
+      debounceTimer = deps.setTimeout(function () {
+        debounceTimer = null;
+        push();
+      }, DEBOUNCE_MS);
+    }
+
+    // Called after every IDBFS flush (the engine flushes right after each save).
+    function notifyFlushed() {
+      if (isSignedIn()) armDebounce();
+    }
+
+    async function syncNow() {
+      if (!isSignedIn()) return;
+      cancelDebounce();
+      await pull(Infinity);
+      cancelDebounce();
+      await push();
+    }
+
     async function signOut() {
+      cancelDebounce();
       if (isSignedIn()) {
         try {
           await call("rpc", "auth/token/revoke");
@@ -219,6 +413,10 @@
       finishConnect: finishConnect,
       signOut: signOut,
       call: call,
+      pull: pull,
+      push: push,
+      notifyFlushed: notifyFlushed,
+      syncNow: syncNow,
     };
   }
 

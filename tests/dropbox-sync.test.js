@@ -1,0 +1,208 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { makeEnv } = require("./fakes/env.js");
+
+const SAVES = "/userdata/data-home/openmw/saves";
+const enc = (s) => new TextEncoder().encode(s);
+const dec = (b) => new TextDecoder().decode(b);
+const sec = (ms) => Math.floor(ms / 1000);
+
+function writeLocal(env, rel, data) {
+  const p = SAVES + "/" + rel;
+  env.fs.mkdirTree(p.slice(0, p.lastIndexOf("/")));
+  env.fs.writeFile(p, enc(data));
+}
+const readLocal = (env, rel) => dec(env.fs.readFile(SAVES + "/" + rel));
+const exists = (env, rel) => env.fs.analyzePath(SAVES + "/" + rel).exists;
+const transfers = (env) => env.dbx.countCalls("files/upload") + env.dbx.countCalls("files/download");
+
+async function signedIn(opts) {
+  const env = makeEnv(opts);
+  await env.signIn();
+  return env;
+}
+
+test("pull onto a fresh device downloads everything with matching times", async () => {
+  const env = await signedIn();
+  const t0 = env.clock.now() - 3600e3;
+  await env.dbx.put("/saves/Nerevar/Quicksave.omwsave", "q1", t0);
+  await env.dbx.put("/saves/Nerevar/Balmora.omwsave", "b1", t0 + 1000);
+  await env.dbx.put("/saves/Fargoth/Seyda Neen.omwsave", "s1", t0 + 2000);
+  const r = await env.sync.pull(15000);
+  assert.deepEqual(r, { done: true, downloaded: 3 });
+  assert.equal(readLocal(env, "Nerevar/Quicksave.omwsave"), "q1");
+  assert.equal(readLocal(env, "Fargoth/Seyda Neen.omwsave"), "s1");
+  assert.equal(sec(env.fs.stat(SAVES + "/Nerevar/Balmora.omwsave").mtime.getTime()), sec(t0 + 1000));
+  assert.equal(env.persisted, 1);
+  assert.equal(env.sync.status().state, "idle");
+  assert.equal(env.sync.status().lastSync, env.clock.now());
+});
+
+test("a save deleted on this device is not downloaded again", async () => {
+  const env = await signedIn();
+  await env.dbx.put("/saves/N/a.omwsave", "a", env.clock.now() - 5000);
+  await env.sync.pull(15000);
+  env.fs.unlink(SAVES + "/N/a.omwsave");
+  const r = await env.sync.pull(15000);
+  assert.equal(r.downloaded, 0);
+  assert.equal(exists(env, "N/a.omwsave"), false);
+  assert.ok(env.dbx.files.has("/saves/N/a.omwsave"));
+});
+
+test("push waits for the debounce, then uploads once with overwrite + client_modified", async () => {
+  const env = await signedIn();
+  env.clock.advance(123);
+  writeLocal(env, "N/new.omwsave", "n1");
+  env.sync.notifyFlushed();
+  assert.equal(env.dbx.countCalls("files/upload"), 0);
+  assert.equal(env.timers.pending(), 1);
+  env.timers.fire();
+  await env.lastRun;
+  const ups = env.dbx.calls.filter((c) => c.endpoint === "files/upload");
+  assert.equal(ups.length, 1);
+  assert.equal(ups[0].arg.path, "/saves/N/new.omwsave");
+  assert.equal(ups[0].arg.mode, "overwrite");
+  assert.equal(ups[0].arg.client_modified, new Date(sec(env.clock.now()) * 1000).toISOString().replace(".000Z", "Z"));
+  assert.equal(dec(env.dbx.files.get("/saves/N/new.omwsave").bytes), "n1");
+});
+
+test("quicksave burst: 20 saves inside the window -> exactly one upload of the last", async () => {
+  const env = await signedIn();
+  for (let i = 1; i <= 20; i++) {
+    env.clock.advance(500);
+    writeLocal(env, "Nerevar/Quicksave.omwsave", "quick" + i);
+    env.sync.notifyFlushed();
+  }
+  assert.equal(env.timers.pending(), 1);
+  env.timers.fire();
+  await env.lastRun;
+  assert.equal(env.dbx.countCalls("files/upload"), 1);
+  assert.equal(dec(env.dbx.files.get("/saves/Nerevar/Quicksave.omwsave").bytes), "quick20");
+});
+
+test("uploads are sequential", async () => {
+  const env = await signedIn();
+  env.dbx.delayUploads(5);
+  writeLocal(env, "N/1.omwsave", "1");
+  writeLocal(env, "N/2.omwsave", "2");
+  writeLocal(env, "M/3.omwsave", "3");
+  await env.sync.syncNow();
+  assert.equal(env.dbx.countCalls("files/upload"), 3);
+  assert.equal(env.dbx.maxUploadsInFlight, 1);
+});
+
+test("conflict: both changed -> remote newer downloads, local newer uploads", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/q.omwsave", "base");
+  await env.sync.syncNow();
+
+  env.clock.advance(10000);
+  writeLocal(env, "N/q.omwsave", "local");
+  await env.dbx.put("/saves/N/q.omwsave", "remote", env.clock.now() + 5000);
+  await env.sync.syncNow();
+  assert.equal(readLocal(env, "N/q.omwsave"), "remote");
+
+  env.clock.advance(20000);
+  writeLocal(env, "N/q.omwsave", "local2");
+  await env.dbx.put("/saves/N/q.omwsave", "remote2", env.clock.now() - 5000);
+  await env.sync.syncNow();
+  assert.equal(dec(env.dbx.files.get("/saves/N/q.omwsave").bytes), "local2");
+});
+
+test("Review Focus 1: a second sync right after a full sync transfers nothing", async () => {
+  const env = await signedIn();
+  env.clock.advance(777); // sub-second local mtimes
+  writeLocal(env, "N/local.omwsave", "l");
+  await env.dbx.put("/saves/N/remote.omwsave", "r", env.clock.now() - 60000 + 321);
+  await env.sync.syncNow();
+  const n = transfers(env);
+  assert.equal(n, 2);
+  await env.sync.syncNow();
+  await env.sync.pull(15000);
+  assert.equal(transfers(env), n);
+});
+
+test("Review Focus 2: unicode save names upload and pull byte-identically", async () => {
+  const env = await signedIn();
+  const rel = "Fargoth – Ring ü/Quicksave.omwsave";
+  writeLocal(env, rel, "ünïcode bytes");
+  await env.sync.syncNow();
+  assert.equal(env.dbx.countCalls("files/upload"), 1);
+  const env2 = makeEnv({ dbx: env.dbx });
+  await env2.signIn();
+  const r = await env2.sync.pull(15000);
+  assert.equal(r.downloaded, 1);
+  assert.equal(readLocal(env2, rel), "ünïcode bytes");
+});
+
+test("Review Focus 3: Dropbox unreachable at boot -> pull resolves quickly, never rejects", async () => {
+  const env = await signedIn({ realTimers: true });
+  env.dbx.failNext(Infinity, { networkError: true });
+  const t = Date.now();
+  const r = await env.sync.pull(50);
+  assert.ok(Date.now() - t < 200, "took " + (Date.now() - t) + "ms");
+  assert.equal(r.done, false);
+  assert.equal(r.downloaded, 0);
+  await env.lastRun.catch(() => {});
+  assert.equal(env.sync.status().state, "error");
+});
+
+test("a transient 503 is retried and the pull completes", async () => {
+  const env = await signedIn();
+  await env.dbx.put("/saves/N/a.omwsave", "a", env.clock.now() - 5000);
+  env.dbx.failNext(1, { status: 503 });
+  const r = await env.sync.pull(15000);
+  assert.deepEqual(r, { done: true, downloaded: 1 });
+});
+
+test("pull timeout: resolves not-done, finishes in background, then reports arrivals", async () => {
+  const env = await signedIn({ realTimers: true });
+  await env.dbx.put("/saves/N/a.omwsave", "a", env.clock.now() - 5000);
+  await env.dbx.put("/saves/N/b.omwsave", "b", env.clock.now() - 5000);
+  env.dbx.delayDownloads(60);
+  const r = await env.sync.pull(20);
+  assert.deepEqual(r, { done: false, downloaded: 0 });
+  assert.equal(env.events.some((e) => e.type === "arrived"), false);
+  await env.lastRun;
+  assert.deepEqual(env.events.filter((e) => e.type === "arrived"), [{ type: "arrived", count: 2 }]);
+  assert.equal(readLocal(env, "N/b.omwsave"), "b");
+});
+
+test("local saves newer than Dropbox found at boot are pushed after the debounce", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/offline.omwsave", "o");
+  await env.sync.pull(15000);
+  assert.equal(env.dbx.countCalls("files/upload"), 0);
+  env.timers.fire();
+  await env.lastRun;
+  assert.equal(env.dbx.countCalls("files/upload"), 1);
+});
+
+test("signed out: no sync entry point touches the network", async () => {
+  const env = makeEnv();
+  writeLocal(env, "N/a.omwsave", "a");
+  assert.deepEqual(await env.sync.pull(15000), { done: true, downloaded: 0 });
+  assert.deepEqual(await env.sync.push(), { uploaded: 0 });
+  env.sync.notifyFlushed();
+  assert.equal(env.timers.pending(), 0);
+  await env.sync.syncNow();
+  assert.equal(env.dbx.calls.length, 0);
+});
+
+test("files over 150 MB are skipped and logged; others still upload", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/huge.omwsave", "x");
+  env.fs._setFakeSize(SAVES + "/N/huge.omwsave", 151 * 1024 * 1024);
+  writeLocal(env, "N/ok.omwsave", "ok");
+  await env.sync.syncNow();
+  const ups = env.dbx.calls.filter((c) => c.endpoint === "files/upload").map((c) => c.arg.path);
+  assert.deepEqual(ups, ["/saves/N/ok.omwsave"]);
+  assert.ok(env.logs.some((l) => /huge\.omwsave/.test(l) && /too big/.test(l)));
+});
+
+test("missing saves directory is not an error", async () => {
+  const env = await signedIn();
+  assert.deepEqual(await env.sync.pull(15000), { done: true, downloaded: 0 });
+  assert.deepEqual(await env.sync.push(), { uploaded: 0 });
+});
