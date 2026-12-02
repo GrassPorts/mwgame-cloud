@@ -63,6 +63,7 @@ function makeEnv(opts = {}) {
     persist: () => persisted++,
     log: (s) => logs.push(s),
     onEvent: (e) => events.push(e),
+    requestTimeoutMs: opts.requestTimeoutMs,
   });
 
   async function signIn() {

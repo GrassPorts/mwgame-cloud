@@ -49,7 +49,9 @@
       challenge = null,
       failures = [],
       downloadDelay = 0,
-      uploadDelay = 0;
+      uploadDelay = 0,
+      hangs = 0,
+      failPaths = new Map();
     var self = {
       files: new Map(), // "/saves/a/b.omwsave" -> {bytes, clientModified, hash}
       calls: [],
@@ -63,6 +65,12 @@
       revokeRefresh: function () { refreshValid.clear(); },
       delayDownloads: function (ms) { downloadDelay = ms; },
       delayUploads: function (ms) { uploadDelay = ms; },
+      // test hooks
+      beforeDownload: null, // fn(path) called when a download request arrives
+      afterList: null, // fn() called when a list_folder page is served
+      omitResultHeader: false, // serve downloads without Dropbox-API-Result
+      failUploadPath: function (path, status) { failPaths.set(path, status); },
+      hangNext: function (n) { hangs += n; }, // next n requests never answer unless aborted
       put: async function (path, data, clientModified) {
         var bytes = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
         self.files.set(path, { bytes: bytes, clientModified: clientModified, hash: await hashHex(bytes) });
@@ -82,6 +90,15 @@
         var raw = await bodyBytes(init.body);
         var call = { host: url.host, endpoint: endpoint, arg: arg, body: raw };
         self.calls.push(call);
+        if (hangs > 0) {
+          hangs--;
+          return new Promise(function (_, reject) {
+            if (init.signal)
+              init.signal.addEventListener("abort", function () {
+                reject(new DOMException("The operation was aborted.", "AbortError"));
+              });
+          });
+        }
 
         var fail = failures.length ? failures.shift() : failures.infinite;
         if (fail) {
@@ -149,22 +166,27 @@
           if (!all.length && endpoint === "files/list_folder")
             return json(409, { error_summary: "path/not_found/..", error: { ".tag": "path", path: { ".tag": "not_found" } } });
           folders.forEach(function (d) { all.unshift({ ".tag": "folder", name: d.split("/").pop(), path_display: d, path_lower: d.toLowerCase() }); });
+          if (self.afterList) self.afterList();
           var page = all.slice(start, start + 2);
           var more = start + 2 < all.length;
           return json(200, { entries: page, cursor: btoa(JSON.stringify({ base: base, off: start + 2 })), has_more: more });
         }
         if (endpoint === "files/download") {
+          if (self.beforeDownload) self.beforeDownload(arg.path);
           if (downloadDelay) await new Promise(function (r) { setTimeout(r, downloadDelay); });
           var fd = self.files.get(arg.path);
           if (!fd) return json(409, { error_summary: "path/not_found/" });
           var meta = { name: arg.path.split("/").pop(), path_display: arg.path, client_modified: isoSec(fd.clientModified), size: fd.bytes.length, content_hash: fd.hash };
-          return new Response(fd.bytes, { status: 200, headers: { "Dropbox-API-Result": asciiJson(meta), "Content-Type": "application/octet-stream" } });
+          var dh = { "Content-Type": "application/octet-stream" };
+          if (!self.omitResultHeader) dh["Dropbox-API-Result"] = asciiJson(meta);
+          return new Response(fd.bytes, { status: 200, headers: dh });
         }
         if (endpoint === "files/upload") {
           self.inFlight++;
           self.maxUploadsInFlight = Math.max(self.maxUploadsInFlight, self.inFlight);
           try {
             await new Promise(function (r) { setTimeout(r, uploadDelay); });
+            if (failPaths.has(arg.path)) return json(failPaths.get(arg.path), { error_summary: "path/insufficient_space/" });
             if (arg.mode !== "overwrite" && !(arg.mode && arg.mode[".tag"] === "overwrite"))
               return json(400, { error_summary: "test: expected overwrite" });
             var cm = Date.parse(arg.client_modified);

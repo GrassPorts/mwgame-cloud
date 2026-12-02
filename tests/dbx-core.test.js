@@ -105,3 +105,7 @@ test("Review Focus 1: ms vs s precision adopts, then plans nothing", () => {
   assert.deepEqual(Object.keys(first.adopt), ["a"]);
   assert.deepEqual(plan(local, remote, first.adopt), P());
 });
+
+test("Final I1: local older than the synced version is stale -> download, never upload", () => {
+  assert.deepEqual(plan({ a: L(T) }, { a: R(T + 9000, "h2") }, { a: M(T + 9000, "h2") }), P([], ["a"]));
+});

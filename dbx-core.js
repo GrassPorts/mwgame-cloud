@@ -78,7 +78,12 @@
       }
       var lChanged = lt !== toSec(m.mtime) || l.size !== m.size;
       var rChanged = r.hash !== m.hash;
-      if (lChanged && !rChanged) out.upload.push(k);
+      // Local "changed" to something older than what was last synced: a stale copy (e.g. a second
+      // tab that loaded the saves before this one synced newer ones). Newer wins: take Dropbox's.
+      if (lChanged && !rChanged) {
+        if (lt < toSec(m.mtime)) out.download.push(k);
+        else out.upload.push(k);
+      }
       else if (rChanged && !lChanged) out.download.push(k);
       else if (lChanged && rChanged) {
         if (lt > rt) out.upload.push(k);

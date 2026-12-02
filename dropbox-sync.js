@@ -15,6 +15,8 @@
   var SAVES_DIR = "/userdata/data-home/openmw/saves";
   var REMOTE_ROOT = "/saves";
   var LOCK = "omw-dbx-sync";
+  var RPC_TIMEOUT_MS = 60000;
+  var CONTENT_TIMEOUT_MS = 300000;
   var K_AUTH = "omw_dbx_auth",
     K_MANIFEST = "omw_dbx_manifest",
     K_PKCE = "omw_dbx_pkce";
@@ -80,12 +82,26 @@
       return { state: s, detail: s === state ? detail : "", lastSync: lastSync };
     }
 
+    // Every request gets a deadline: a request that never answers must not hold the sync lock.
+    function timeoutSignal(ms) {
+      if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) return AbortSignal.timeout(ms);
+      var c = new AbortController();
+      setTimeout(function () {
+        c.abort();
+      }, ms);
+      return c.signal;
+    }
+    function timeoutFor(kind) {
+      return deps.requestTimeoutMs || (kind === "content" ? CONTENT_TIMEOUT_MS : RPC_TIMEOUT_MS);
+    }
+
     async function tokenRequest(fields) {
       fields.client_id = deps.appKey;
       return deps.fetch(TOKEN_URL, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams(fields).toString(),
+        signal: timeoutSignal(timeoutFor("rpc")),
       });
     }
 
@@ -122,7 +138,9 @@
       setState("idle");
     }
 
+    // Dropbox rejected our login. A player who signed out themselves gets no "disconnected" toast.
     function disconnect(why) {
+      if (!isSignedIn()) return Disconnected(why);
       writeJson(deps.storage, K_AUTH, null);
       log("disconnected: " + why);
       setState("idle");
@@ -130,17 +148,41 @@
       return Disconnected(why);
     }
 
+    async function backoff(label, attempt, r) {
+      var wait = r ? await retryAfterOf(r) : null;
+      var ms = Core.retryDelayMs(attempt, wait, deps.random());
+      log(label + ": " + (r ? "HTTP " + r.status : "offline") + ", retrying in " + ms + " ms");
+      setState("backoff", Math.round(ms / 1000) + "");
+      await deps.sleep(ms);
+    }
+
+    // Token refresh with the same backoff as API calls; only an explicit rejection signs out.
     async function refresh() {
-      var a = getAuth();
-      if (!a) throw Disconnected("signed out");
-      var r = await tokenRequest({ grant_type: "refresh_token", refresh_token: a.refresh });
-      var body = await r.json().catch(function () { return {}; });
-      if (r.status === 400 || r.status === 401) throw disconnect(body.error || "refresh rejected");
-      if (!r.ok) throw new Error("token refresh HTTP " + r.status);
-      a.access = body.access_token;
-      a.expiresAt = deps.now() + body.expires_in * 1000;
-      writeJson(deps.storage, K_AUTH, a);
-      return a;
+      for (var attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        var a = getAuth();
+        if (!a) throw Disconnected("signed out");
+        var r = null;
+        try {
+          r = await tokenRequest({ grant_type: "refresh_token", refresh_token: a.refresh });
+        } catch (e) {
+          log("token refresh: network error " + e);
+        }
+        if (r && (r.status === 400 || r.status === 401)) {
+          var body = await r.json().catch(function () { return {}; });
+          throw disconnect(body.error || "refresh rejected");
+        }
+        if (r && r.ok) {
+          var b = await r.json();
+          if (!isSignedIn()) throw Disconnected("signed out");
+          a.access = b.access_token;
+          a.expiresAt = deps.now() + b.expires_in * 1000;
+          writeJson(deps.storage, K_AUTH, a);
+          return a;
+        }
+        if (attempt === MAX_ATTEMPTS - 1) break;
+        await backoff("token refresh", attempt, r);
+      }
+      throw new Error("token refresh: gave up after " + MAX_ATTEMPTS + " attempts");
     }
 
     async function retryAfterOf(r) {
@@ -163,7 +205,7 @@
       var refreshed = false;
       for (var attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
         var headers = { Authorization: "Bearer " + a.access };
-        var init = { method: "POST", headers: headers };
+        var init = { method: "POST", headers: headers, signal: timeoutSignal(timeoutFor(kind)) };
         if (kind === "content") {
           headers["Dropbox-API-Arg"] = Core.apiArg(opts.arg || {});
           if (opts.body !== undefined) {
@@ -174,8 +216,7 @@
           headers["Content-Type"] = "application/json";
           init.body = JSON.stringify(opts.json);
         }
-        var r = null,
-          wait = null;
+        var r = null;
         try {
           r = await deps.fetch((kind === "content" ? CONTENT : RPC) + path, init);
         } catch (e) {
@@ -192,12 +233,8 @@
           if (state === "backoff") setState("syncing");
           return r;
         }
-        if (r) wait = await retryAfterOf(r);
         if (attempt === MAX_ATTEMPTS - 1) break;
-        var ms = Core.retryDelayMs(attempt, wait, deps.random());
-        log(path + ": " + (r ? "HTTP " + r.status : "offline") + ", retrying in " + ms + " ms");
-        setState("backoff", Math.round(ms / 1000) + "");
-        await deps.sleep(ms);
+        await backoff(path, attempt, r);
       }
       throw new Error(path + ": gave up after " + MAX_ATTEMPTS + " attempts");
     }
@@ -205,12 +242,30 @@
     // ---- sync engine -------------------------------------------------------------------------
     var savesDir = deps.savesDir || SAVES_DIR;
     var debounceTimer = null;
+    var gen = 0; // bumped by signOut: runs still in flight must not write the old manifest back
+    var rejected = {}; // rel -> {mtime, size} Dropbox refused; not retried until the file changes
+    var pushing = null,
+      pushAgain = false;
 
     function getManifest() {
       return readJson(deps.storage, K_MANIFEST, {});
     }
-    function saveManifest(m) {
-      writeJson(deps.storage, K_MANIFEST, m);
+    function manifestWriter(g) {
+      return function (m) {
+        if (g === gen && isSignedIn()) writeJson(deps.storage, K_MANIFEST, m);
+      };
+    }
+
+    function statLocal(rel) {
+      try {
+        var st = deps.fs.stat(savesDir + "/" + rel);
+        return { mtime: st.mtime.getTime(), size: st.size };
+      } catch (e) {
+        return null;
+      }
+    }
+    function same(a, b) {
+      return a ? !!b && a.mtime === b.mtime && a.size === b.size : !b;
     }
 
     function walkLocal() {
@@ -250,44 +305,54 @@
       }
     }
 
-    async function download(rel, manifest) {
+    // `expect` is the local file as the plan saw it (undefined if absent). If the engine wrote the
+    // file since, the player's newer save wins: skip, and the next sync sorts it out.
+    // Metadata comes from the listing, not the Dropbox-API-Result header (a service worker that
+    // rebuilds responses may drop non-safelisted headers).
+    async function download(rel, remote, expect, save, manifest) {
       var r = await call("content", "files/download", { arg: { path: REMOTE_ROOT + "/" + rel } });
       if (!r.ok) throw new Error("download " + rel + ": HTTP " + r.status);
-      var meta = JSON.parse(r.headers.get("Dropbox-API-Result"));
       var bytes = new Uint8Array(await r.arrayBuffer());
+      if (!same(statLocal(rel), expect)) {
+        log("not overwriting " + rel + ": it changed while downloading");
+        return false;
+      }
       var p = savesDir + "/" + rel,
-        cm = Date.parse(meta.client_modified);
+        cm = remote.clientModified;
       deps.fs.mkdirTree(p.slice(0, p.lastIndexOf("/")));
       deps.fs.writeFile(p, bytes);
       deps.fs.utime(p, cm, cm);
-      manifest[rel] = { mtime: cm, size: bytes.length, hash: meta.content_hash };
-      saveManifest(manifest);
+      manifest[rel] = { mtime: cm, size: bytes.length, hash: remote.hash };
+      save(manifest);
+      return true;
     }
 
-    async function upload(rel, l, manifest) {
+    // Returns true when uploaded. A file that changed since the scan is skipped (its own flush
+    // re-arms the push); a file Dropbox refuses is remembered and not retried until it changes.
+    async function upload(rel, l, save, manifest, errors) {
       if (l.size > MAX_UPLOAD) {
         log("skipping " + rel + ": too big (" + l.size + " bytes)");
         return false;
       }
+      if (!same(statLocal(rel), l)) return false;
       var bytes = deps.fs.readFile(savesDir + "/" + rel);
+      if (bytes.length !== l.size) return false;
       var r = await call("content", "files/upload", {
         arg: { path: REMOTE_ROOT + "/" + rel, mode: "overwrite", client_modified: Core.isoSec(l.mtime), mute: true },
         body: bytes,
       });
-      if (!r.ok) throw new Error("upload " + rel + ": HTTP " + r.status);
+      if (!r.ok) {
+        var why = await r.text().catch(function () { return ""; });
+        log("upload " + rel + " refused: HTTP " + r.status + " " + why.slice(0, 200));
+        rejected[rel] = l;
+        errors.push(rel + ": HTTP " + r.status);
+        return false;
+      }
       var meta = await r.json();
+      delete rejected[rel];
       manifest[rel] = { mtime: l.mtime, size: l.size, hash: meta.content_hash };
-      saveManifest(manifest);
+      save(manifest);
       return true;
-    }
-
-    function applyAdopt(manifest, adopt) {
-      var any = false;
-      Object.keys(adopt).forEach(function (k) {
-        manifest[k] = adopt[k];
-        any = true;
-      });
-      if (any) saveManifest(manifest);
     }
 
     function failed(e) {
@@ -297,29 +362,42 @@
     }
 
     async function runPull() {
+      var save = manifestWriter(gen);
       setState("syncing");
       var manifest = getManifest();
-      var plan = Core.planSync(walkLocal(), await listRemote(), manifest);
-      applyAdopt(manifest, plan.adopt);
-      for (var i = 0; i < plan.download.length; i++) await download(plan.download[i], manifest);
-      if (plan.download.length) deps.persist();
+      var local = walkLocal();
+      var remote = await listRemote();
+      var plan = Core.planSync(local, remote, manifest);
+      if (Object.keys(plan.adopt).length) save(Object.assign(manifest, plan.adopt));
+      var n = 0;
+      for (var i = 0; i < plan.download.length; i++) {
+        var rel = plan.download[i];
+        if (await download(rel, remote[rel], local[rel], save, manifest)) n++;
+      }
+      if (n) deps.persist();
       if (plan.upload.length) armDebounce();
       lastSync = deps.now();
       setState("idle");
-      return plan.download.length;
+      return n;
     }
 
     async function runPush() {
+      var save = manifestWriter(gen);
       setState("syncing");
       var manifest = getManifest();
       var local = walkLocal();
       var plan = Core.planSync(local, await listRemote(), manifest);
-      applyAdopt(manifest, plan.adopt);
-      var n = 0;
-      for (var i = 0; i < plan.upload.length; i++)
-        if (await upload(plan.upload[i], local[plan.upload[i]], manifest)) n++;
+      if (Object.keys(plan.adopt).length) save(Object.assign(manifest, plan.adopt));
+      var n = 0,
+        errors = [];
+      for (var i = 0; i < plan.upload.length; i++) {
+        var rel = plan.upload[i];
+        if (rejected[rel] && same(rejected[rel], local[rel])) continue;
+        if (await upload(rel, local[rel], save, manifest, errors)) n++;
+      }
       lastSync = deps.now();
-      setState("idle");
+      if (errors.length) setState("error", "Dropbox refused " + errors.join(", "));
+      else setState("idle");
       return n;
     }
 
@@ -352,17 +430,31 @@
       });
     }
 
+    // At most one push runs; requests while it runs collapse into a single rerun afterwards.
     function push() {
       if (!isSignedIn()) return Promise.resolve({ uploaded: 0 });
-      return deps.lock(LOCK, runPush).then(
-        function (n) {
-          return { uploaded: n };
-        },
-        function (e) {
-          failed(e);
-          return { uploaded: 0 };
-        },
-      );
+      if (pushing) {
+        pushAgain = true;
+        return pushing;
+      }
+      pushing = (async function () {
+        var total = 0;
+        try {
+          do {
+            pushAgain = false;
+            try {
+              total += await deps.lock(LOCK, runPush);
+            } catch (e) {
+              failed(e);
+              break;
+            }
+          } while (pushAgain && isSignedIn());
+        } finally {
+          pushing = null;
+        }
+        return { uploaded: total };
+      })();
+      return pushing;
     }
 
     function cancelDebounce() {
@@ -377,9 +469,30 @@
       }, DEBOUNCE_MS);
     }
 
+    // Is there a local save newer than what was last synced? Purely local (no network): the page
+    // flushes every 15 s whether or not anything was saved.
+    function hasLocalChanges() {
+      var manifest = getManifest(),
+        local;
+      try {
+        local = walkLocal();
+      } catch (e) {
+        return false;
+      }
+      return Object.keys(local).some(function (rel) {
+        var l = local[rel],
+          m = manifest[rel];
+        if (rejected[rel] && same(rejected[rel], l)) return false;
+        if (!m) return true;
+        var lt = Core.toSec(l.mtime),
+          mt = Core.toSec(m.mtime);
+        return lt > mt || (lt === mt && l.size !== m.size);
+      });
+    }
+
     // Called after every IDBFS flush (the engine flushes right after each save).
     function notifyFlushed() {
-      if (isSignedIn()) armDebounce();
+      if (isSignedIn() && hasLocalChanges()) armDebounce();
     }
 
     async function syncNow() {
@@ -392,6 +505,7 @@
     }
 
     async function signOut() {
+      gen++;
       cancelDebounce();
       if (isSignedIn()) {
         try {
@@ -402,6 +516,7 @@
       }
       writeJson(deps.storage, K_AUTH, null);
       writeJson(deps.storage, K_MANIFEST, null);
+      rejected = {};
       lastSync = null;
       setState("idle");
     }
