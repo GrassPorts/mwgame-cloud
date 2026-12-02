@@ -426,4 +426,69 @@
     return;
   }
   root.createDropboxSync = createDropboxSync;
+  if (root.__omwDbxNoAuto || typeof window === "undefined") return;
+
+  // localStorage/sessionStorage can throw (private mode, blocked site data): degrade to no-ops.
+  function safe(getStore) {
+    function s() {
+      try {
+        return getStore();
+      } catch (e) {
+        return null;
+      }
+    }
+    return {
+      getItem: function (k) {
+        try {
+          return s() ? s().getItem(k) : null;
+        } catch (e) {
+          return null;
+        }
+      },
+      setItem: function (k, v) {
+        try {
+          if (s()) s().setItem(k, v);
+        } catch (e) {}
+      },
+      removeItem: function (k) {
+        try {
+          if (s()) s().removeItem(k);
+        } catch (e) {}
+      },
+    };
+  }
+  var deps = {
+    appKey: DROPBOX_APP_KEY,
+    fetch: function (u, i) {
+      return window.fetch(u, i);
+    },
+    storage: safe(function () { return window.localStorage; }),
+    session: safe(function () { return window.sessionStorage; }),
+    lock: function (name, fn) {
+      try {
+        if (navigator.locks && navigator.locks.request) return navigator.locks.request(name, fn);
+      } catch (e) {}
+      return Promise.resolve().then(fn);
+    },
+    now: Date.now,
+    setTimeout: function (f, ms) { return window.setTimeout(f, ms); },
+    clearTimeout: function (id) { window.clearTimeout(id); },
+    sleep: function (ms) { return new Promise(function (r) { window.setTimeout(r, ms); }); },
+    random: Math.random,
+    randomBytes: function (n) { return crypto.getRandomValues(new Uint8Array(n)); },
+    persist: function () {
+      if (window.__omwSyncfs) window.__omwSyncfs();
+    },
+    log: function (s) {
+      try {
+        console.log(s);
+      } catch (e) {}
+    },
+    onEvent: function (e) {
+      window.dispatchEvent(new CustomEvent("omw-dbx", { detail: e }));
+    },
+  };
+  // Emscripten's FS global appears once openmw.js has loaded; read it at call time.
+  Object.defineProperty(deps, "fs", { get: function () { return window.FS; } });
+  window.OmwDropbox = createDropboxSync(deps);
 })(typeof self !== "undefined" ? self : this);

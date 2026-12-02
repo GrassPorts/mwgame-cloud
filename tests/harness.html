@@ -17,10 +17,6 @@
     <script src="../dropbox-panel.js"></script>
     <script>
       var canvas = document.getElementById("canvas");
-      // Copy of index.html's input guard: unmodified keys pull focus back to the canvas.
-      window.addEventListener("keydown", function (e) {
-        if (document.activeElement !== canvas && !e.metaKey && !e.ctrlKey && !e.altKey) canvas.focus();
-      });
       window.__fs = FakeFS.createFakeFS();
       window.__fs.mkdirTree("/userdata/data-home/openmw/saves");
       window.OmwDropbox = createDropboxSync({
@@ -41,6 +37,11 @@
         onEvent: function (e) { window.dispatchEvent(new CustomEvent("omw-dbx", { detail: e })); },
       });
       window.__panel = mountDropboxPanel(window.OmwDropbox, { canvas: canvas });
+      // Copy of index.html's input guard, registered after the panel as in index.html: unmodified keys pull focus back to the canvas.
+      window.addEventListener("keydown", function (e) {
+        if (e.key === "Tab") return e.preventDefault();
+        if (document.activeElement !== canvas && !e.metaKey && !e.ctrlKey && !e.altKey) canvas.focus();
+      }, { capture: true });
       // Stands in for SDL: registered after the page scripts, like the engine's listeners.
       window.__engineKeys = [];
       window.addEventListener("keydown", function (e) { window.__engineKeys.push(e.code); });
