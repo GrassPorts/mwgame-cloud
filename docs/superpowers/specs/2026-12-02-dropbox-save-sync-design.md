@@ -1,7 +1,7 @@
 # Dropbox save sync — design
 
 Date: 2026-12-02
-Status: draft, awaiting approval
+Status: approved 2026-12-02. Dropbox app key: `7zp5vzuq541dybr`
 
 ## Intent
 
