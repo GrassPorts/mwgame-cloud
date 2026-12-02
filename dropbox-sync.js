@@ -12,7 +12,8 @@
   var MAX_ATTEMPTS = 6;
   var DEBOUNCE_MS = 10000;
   var MAX_UPLOAD = 150 * 1024 * 1024;
-  var SAVES_DIR = "/userdata/data-home/openmw/saves";
+  // OpenMW keeps saves in <user-data>/saves; the bundled openmw.cfg sets user-data=/userdata.
+  var SAVES_DIR = "/userdata/saves";
   var REMOTE_ROOT = "/saves";
   var LOCK = "omw-dbx-sync";
   var RPC_TIMEOUT_MS = 60000;
@@ -240,7 +241,10 @@
     }
 
     // ---- sync engine -------------------------------------------------------------------------
-    var savesDir = deps.savesDir || SAVES_DIR;
+    // Read on every use: the browser derives it from the engine's openmw.cfg, which can appear late.
+    function dir() {
+      return deps.savesDir || SAVES_DIR;
+    }
     var debounceTimer = null;
     var gen = 0; // bumped by signOut: runs still in flight must not write the old manifest back
     var rejected = {}; // rel -> {mtime, size} Dropbox refused; not retried until the file changes
@@ -258,7 +262,7 @@
 
     function statLocal(rel) {
       try {
-        var st = deps.fs.stat(savesDir + "/" + rel);
+        var st = deps.fs.stat(dir() + "/" + rel);
         return { mtime: st.mtime.getTime(), size: st.size };
       } catch (e) {
         return null;
@@ -271,6 +275,7 @@
     function walkLocal() {
       var fs = deps.fs,
         out = {};
+      var savesDir = dir();
       if (!fs || !fs.analyzePath(savesDir).exists) return out;
       (function walk(dir, rel) {
         fs.readdir(dir).forEach(function (name) {
@@ -317,7 +322,7 @@
         log("not overwriting " + rel + ": it changed while downloading");
         return false;
       }
-      var p = savesDir + "/" + rel,
+      var p = dir() + "/" + rel,
         cm = remote.clientModified;
       deps.fs.mkdirTree(p.slice(0, p.lastIndexOf("/")));
       deps.fs.writeFile(p, bytes);
@@ -335,7 +340,7 @@
         return false;
       }
       if (!same(statLocal(rel), l)) return false;
-      var bytes = deps.fs.readFile(savesDir + "/" + rel);
+      var bytes = deps.fs.readFile(dir() + "/" + rel);
       if (bytes.length !== l.size) return false;
       var r = await call("content", "files/upload", {
         arg: { path: REMOTE_ROOT + "/" + rel, mode: "overwrite", client_modified: Core.isoSec(l.mtime), mute: true },
@@ -605,5 +610,16 @@
   };
   // Emscripten's FS global appears once openmw.js has loaded; read it at call time.
   Object.defineProperty(deps, "fs", { get: function () { return window.FS; } });
+  // Saves live in <user-data>/saves, where user-data comes from the engine's /openmw.cfg.
+  Object.defineProperty(deps, "savesDir", {
+    get: function () {
+      try {
+        var cfg = new TextDecoder().decode(window.FS.readFile("/openmw.cfg"));
+        var m = cfg.match(/^user-data=(.*)$/m);
+        if (m) return m[1].trim().replace(/^"|"$/g, "").replace(/\/+$/, "") + "/saves";
+      } catch (e) {}
+      return SAVES_DIR;
+    },
+  });
   window.OmwDropbox = createDropboxSync(deps);
 })(typeof self !== "undefined" ? self : this);

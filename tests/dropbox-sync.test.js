@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { makeEnv } = require("./fakes/env.js");
 
-const SAVES = "/userdata/data-home/openmw/saves";
+const SAVES = "/userdata/saves";
 const enc = (s) => new TextEncoder().encode(s);
 const dec = (b) => new TextDecoder().decode(b);
 const sec = (ms) => Math.floor(ms / 1000);

@@ -98,7 +98,7 @@ test("connecting with saves already in Dropbox downloads them and shows the relo
   await shortcut(t.page);
   await connect(t);
   await t.page.getByText("1 save arrived from Dropbox — reload to see them").waitFor();
-  assert.equal(await t.page.evaluate(() => __fs.analyzePath("/userdata/data-home/openmw/saves/N/a.omwsave").exists), true);
+  assert.equal(await t.page.evaluate(() => __fs.analyzePath("/userdata/saves/N/a.omwsave").exists), true);
   await t.context.close();
 });
 
@@ -118,8 +118,8 @@ test("Sync now uploads a local save and updates Last sync; Sign out returns to s
   await shortcut(t.page);
   await connect(t);
   await t.page.evaluate(() => {
-    __fs.mkdirTree("/userdata/data-home/openmw/saves/N");
-    __fs.writeFile("/userdata/data-home/openmw/saves/N/a.omwsave", new TextEncoder().encode("a"));
+    __fs.mkdirTree("/userdata/saves/N");
+    __fs.writeFile("/userdata/saves/N/a.omwsave", new TextEncoder().encode("a"));
   });
   await t.page.getByText(/Last sync: (?!never)/).waitFor(); // first sync after connecting
   await t.page.getByRole("button", { name: "Sync now" }).click();
