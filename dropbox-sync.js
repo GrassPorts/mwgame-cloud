@@ -20,7 +20,8 @@
   var CONTENT_TIMEOUT_MS = 300000;
   var K_AUTH = "omw_dbx_auth",
     K_MANIFEST = "omw_dbx_manifest",
-    K_PKCE = "omw_dbx_pkce";
+    K_PKCE = "omw_dbx_pkce",
+    K_AUTO = "omw_dbx_auto";
 
   var Core =
     typeof module !== "undefined" && module.exports ? require("./dbx-core.js") : root.DbxCore;
@@ -380,7 +381,7 @@
         if (await download(rel, remote[rel], local[rel], save, manifest)) n++;
       }
       if (n) deps.persist();
-      if (plan.upload.length) armDebounce();
+      if (plan.upload.length && isAuto()) armDebounce();
       lastSync = deps.now();
       setState("idle");
       return n;
@@ -495,9 +496,109 @@
       });
     }
 
+    // Auto-sync switch (per browser). Off: nothing moves unless the player presses a button.
+    function isAuto() {
+      try {
+        return deps.storage.getItem(K_AUTO) !== "0";
+      } catch (e) {
+        return true;
+      }
+    }
+    function setAuto(on) {
+      try {
+        deps.storage.setItem(K_AUTO, on ? "1" : "0");
+      } catch (e) {}
+      if (!on) cancelDebounce();
+      else notifyFlushed();
+      emit({ type: "status" });
+    }
+
     // Called after every IDBFS flush (the engine flushes right after each save).
     function notifyFlushed() {
-      if (isSignedIn() && hasLocalChanges()) armDebounce();
+      if (isSignedIn() && isAuto() && hasLocalChanges()) armDebounce();
+    }
+
+    // ---- manual transfers: one direction wins, after the player confirms the list ---------------
+    // Same save on both sides? The manifest says so (both unchanged since the last sync), or, with
+    // no record, the same second and size.
+    function inSync(l, r, m) {
+      if (m)
+        return Core.toSec(l.mtime) === Core.toSec(m.mtime) && l.size === m.size && r.hash === m.hash;
+      return Core.toSec(l.mtime) === Core.toSec(r.clientModified) && l.size === r.size;
+    }
+    function compare(fromSide, toSide, manifest, localIsFrom) {
+      var send = [],
+        replace = [];
+      Object.keys(fromSide)
+        .sort()
+        .forEach(function (rel) {
+          var other = toSide[rel];
+          if (!other) return send.push(rel);
+          var l = localIsFrom ? fromSide[rel] : other,
+            r = localIsFrom ? other : fromSide[rel];
+          if (inSync(l, r, manifest[rel])) return;
+          send.push(rel);
+          replace.push(rel);
+        });
+      return { send: send, replace: replace };
+    }
+
+    var previewLocal = null; // local saves as the download preview saw them (guards against clobbering)
+
+    function previewUpload() {
+      return deps.lock(LOCK, async function () {
+        var remote = await listRemote();
+        return compare(walkLocal(), remote, getManifest(), true);
+      });
+    }
+    function previewDownload() {
+      return deps.lock(LOCK, async function () {
+        var local = walkLocal();
+        var remote = await listRemote();
+        previewLocal = local;
+        return compare(remote, local, getManifest(), false);
+      });
+    }
+
+    function uploadAll(rels) {
+      cancelDebounce();
+      return deps.lock(LOCK, async function () {
+        var save = manifestWriter(gen);
+        setState("syncing");
+        var manifest = getManifest(),
+          local = walkLocal(),
+          done = 0,
+          errors = [];
+        for (var i = 0; i < rels.length; i++) {
+          var l = local[rels[i]];
+          if (l && (await upload(rels[i], l, save, manifest, errors))) done++;
+        }
+        lastSync = deps.now();
+        if (errors.length) setState("error", "Dropbox refused " + errors.join(", "));
+        else setState("idle");
+        return { done: done, skipped: rels.length - done };
+      });
+    }
+
+    function downloadAll(rels) {
+      cancelDebounce();
+      return deps.lock(LOCK, async function () {
+        var save = manifestWriter(gen);
+        setState("syncing");
+        var manifest = getManifest(),
+          seen = previewLocal || walkLocal(),
+          remote = await listRemote(),
+          done = 0;
+        previewLocal = null;
+        for (var i = 0; i < rels.length; i++) {
+          var rel = rels[i];
+          if (remote[rel] && (await download(rel, remote[rel], seen[rel], save, manifest))) done++;
+        }
+        if (done) deps.persist();
+        lastSync = deps.now();
+        setState("idle");
+        return { done: done, skipped: rels.length - done };
+      });
     }
 
     async function syncNow() {
@@ -538,6 +639,12 @@
       push: push,
       notifyFlushed: notifyFlushed,
       syncNow: syncNow,
+      isAuto: isAuto,
+      setAuto: setAuto,
+      previewUpload: previewUpload,
+      previewDownload: previewDownload,
+      uploadAll: uploadAll,
+      downloadAll: downloadAll,
     };
   }
 

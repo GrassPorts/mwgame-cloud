@@ -29,10 +29,10 @@ test.after(async () => {
   srv?.server.close();
 });
 
-async function openPage(dbx, initAuth) {
-  const context = await browser.newContext();
+async function openPage(dbx, initAuth, existingContext) {
+  const context = existingContext || (await browser.newContext());
   context.setDefaultTimeout(60000);
-  await routeDropbox(context, dbx);
+  if (!existingContext) await routeDropbox(context, dbx);
   if (initAuth) await context.addInitScript((a) => localStorage.setItem("omw_dbx_auth", a), JSON.stringify(initAuth));
   const page = await context.newPage();
   const ours = [];
@@ -113,4 +113,20 @@ test("signed in: a Dropbox save is in the saves dir before the engine starts", a
   for (let i = 0; i < 300 && !dbx.files.has("/saves/Nerevar/Smoke.omwsave"); i++) await t.page.waitForTimeout(100);
   assert.ok(dbx.files.has("/saves/Nerevar/Smoke.omwsave"), "save was not uploaded within 30 s");
   await t.context.close();
+});
+
+test("auto-sync off: booting signed in makes no Dropbox calls", async () => {
+  const dbx = createFakeDropbox();
+  await dbx.put("/saves/Nerevar/Quicksave.omwsave", "from-dropbox", Date.now() - 3600e3);
+  const auth = await issueAuth(dbx);
+  const before = dbx.calls.length;
+  const context = await browser.newContext();
+  await routeDropbox(context, dbx);
+  await context.addInitScript(() => localStorage.setItem("omw_dbx_auto", "0"));
+  const t = await openPage(dbx, auth, context);
+  await t.page.waitForFunction(() => typeof FS !== "undefined" && FS.analyzePath("/userdata/config/openmw/openmw.cfg").exists, null, { timeout: 120000 });
+  await t.page.waitForTimeout(3000);
+  assert.equal(dbx.calls.length, before);
+  assert.equal(await t.page.evaluate(() => FS.analyzePath("/userdata/saves/Nerevar/Quicksave.omwsave").exists), false);
+  await context.close();
 });
