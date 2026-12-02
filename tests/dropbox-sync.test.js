@@ -206,3 +206,11 @@ test("missing saves directory is not an error", async () => {
   assert.deepEqual(await env.sync.pull(15000), { done: true, downloaded: 0 });
   assert.deepEqual(await env.sync.push(), { uploaded: 0 });
 });
+
+test("syncNow reports how many saves it downloaded and uploaded", async () => {
+  const env = await signedIn();
+  await env.dbx.put("/saves/N/r.omwsave", "r", env.clock.now() - 60000);
+  writeLocal(env, "N/l.omwsave", "l");
+  assert.deepEqual(await env.sync.syncNow(), { downloaded: 1, uploaded: 1 });
+  assert.deepEqual(await makeEnv().sync.syncNow(), { downloaded: 0, uploaded: 0 });
+});

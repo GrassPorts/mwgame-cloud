@@ -383,11 +383,12 @@
     }
 
     async function syncNow() {
-      if (!isSignedIn()) return;
+      if (!isSignedIn()) return { downloaded: 0, uploaded: 0 };
       cancelDebounce();
-      await pull(Infinity);
+      var p = await pull(Infinity);
       cancelDebounce();
-      await push();
+      var u = await push();
+      return { downloaded: p.downloaded, uploaded: u.uploaded };
     }
 
     async function signOut() {
