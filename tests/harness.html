@@ -39,10 +39,12 @@
       window.__panel = mountDropboxPanel(window.OmwDropbox, { canvas: canvas });
       // Copy of index.html's input guard, registered after the panel as in index.html: unmodified keys pull focus back to the canvas.
       window.addEventListener("keydown", function (e) {
+        if (e.omwUiKey) return;
         if (e.key === "Tab") return e.preventDefault();
         if (document.activeElement !== canvas && !e.metaKey && !e.ctrlKey && !e.altKey) canvas.focus();
       }, { capture: true });
-      // Stands in for SDL: registered after the page scripts, like the engine's listeners.
+      // Stands in for SDL: registered after the page scripts on window, bubble phase, like the
+      // engine's listeners (SDL passes useCapture=0). The capture one only checks the shortcut.
       window.__engineKeys = [];
       window.addEventListener("keydown", function (e) { window.__engineKeys.push(e.code); });
       window.addEventListener("keydown", function (e) { window.__engineKeysCapture = (window.__engineKeysCapture || []).concat(e.code); }, true);

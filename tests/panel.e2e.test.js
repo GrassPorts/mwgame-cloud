@@ -15,11 +15,12 @@ test.after(async () => {
   srv?.server.close();
 });
 
-async function open() {
+async function open(setup) {
   const context = await browser.newContext();
   context.setDefaultTimeout(8000);
   const dbx = createFakeDropbox();
   await routeDropbox(context, dbx);
+  if (setup) await setup(context);
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(e));
@@ -74,12 +75,26 @@ test("Review Focus 5: typing in the panel stays in the panel", async () => {
   await shortcut(t.page);
   const input = t.page.getByPlaceholder("Paste the code from Dropbox");
   await input.click();
-  const before = await t.page.evaluate(() => [window.__engineKeys.length, (window.__engineKeysCapture || []).length]);
+  const before = await t.page.evaluate(() => window.__engineKeys.length);
   await t.page.keyboard.type("TESTCODE");
   assert.equal(await input.inputValue(), "TESTCODE");
   assert.equal(await t.page.evaluate(() => document.activeElement.tagName), "INPUT");
-  const after = await t.page.evaluate(() => [window.__engineKeys.length, (window.__engineKeysCapture || []).length]);
-  assert.deepEqual(after, before);
+  assert.equal(await t.page.evaluate(() => window.__engineKeys.length), before);
+  await t.context.close();
+});
+
+test("Enter in the code box submits it, and the engine never sees the Enter", async () => {
+  const t = await open();
+  await shortcut(t.page);
+  const [popup] = await Promise.all([t.context.waitForEvent("page"), t.page.getByRole("button", { name: "Connect Dropbox" }).click()]);
+  t.dbx.expectChallenge(new URL(popup.url()).searchParams.get("code_challenge"));
+  await popup.close();
+  const input = t.page.getByPlaceholder("Paste the code from Dropbox");
+  await input.fill("TESTCODE");
+  const before = await t.page.evaluate(() => window.__engineKeys.length);
+  await input.press("Enter");
+  await t.page.getByText("Idle").waitFor();
+  assert.equal(await t.page.evaluate(() => window.__engineKeys.length), before);
   await t.context.close();
 });
 
@@ -251,5 +266,89 @@ test("nothing to transfer says so instead of asking", async () => {
   await t.page.getByText("Dropbox already has all your saves.").waitFor();
   await t.page.getByRole("button", { name: "Download saves" }).click();
   await t.page.getByText("This browser already has all your Dropbox saves.").waitFor();
+  await t.context.close();
+});
+
+// ---- Eruda (in-page devtools) toggle ------------------------------------------------------------
+const ERUDA_URL = "https://cdn.jsdelivr.net/npm/eruda@3.4.3/eruda.min.js";
+// Stands in for Eruda: records init/destroy and renders one text input where Eruda's console goes.
+const FAKE_ERUDA = `window.eruda = {
+  init: function (o) {
+    var d = document.createElement("div"); d.id = "fake-eruda"; d.style.cssText = "position:fixed;top:0;left:0;z-index:100001";
+    var i = document.createElement("input"); i.id = "fake-eruda-input"; d.appendChild(i);
+    i.addEventListener("keydown", function (e) { if (e.key === "Enter") window.__erudaRan = i.value; });
+    (o && o.container || document.body).appendChild(d);
+    window.__erudaInits = (window.__erudaInits || 0) + 1;
+  },
+  destroy: function () {
+    var d = document.getElementById("fake-eruda"); if (d) d.remove();
+    window.__erudaDestroys = (window.__erudaDestroys || 0) + 1;
+  }
+};`;
+function routeEruda(ok = true) {
+  return (context) =>
+    context.route(ERUDA_URL, (r) =>
+      ok
+        ? r.fulfill({ status: 200, contentType: "application/javascript", headers: { "Access-Control-Allow-Origin": "*" }, body: FAKE_ERUDA })
+        : r.abort("failed"),
+    );
+}
+
+test("the Eruda button turns Eruda on and off and remembers the choice", async () => {
+  const t = await open(routeEruda());
+  await shortcut(t.page);
+  await t.page.getByRole("button", { name: "Eruda: off" }).click();
+  await t.page.getByRole("button", { name: "Eruda: on" }).waitFor();
+  assert.equal(await t.page.evaluate(() => window.__erudaInits), 1);
+  assert.equal(await t.page.locator("#omw-eruda #fake-eruda").count(), 1);
+  assert.equal(await t.page.evaluate(() => localStorage.getItem("omw_eruda")), "1");
+  await t.page.getByRole("button", { name: "Eruda: on" }).click();
+  await t.page.getByRole("button", { name: "Eruda: off" }).waitFor();
+  assert.equal(await t.page.evaluate(() => window.__erudaDestroys), 1);
+  assert.equal(await t.page.locator("#fake-eruda").count(), 0);
+  assert.equal(await t.page.evaluate(() => localStorage.getItem("omw_eruda")), null);
+  // On again after off: init runs again on the already-loaded script.
+  await t.page.getByRole("button", { name: "Eruda: off" }).click();
+  await t.page.getByRole("button", { name: "Eruda: on" }).waitFor();
+  assert.equal(await t.page.evaluate(() => window.__erudaInits), 2);
+  assert.deepEqual(t.errors, []);
+  await t.context.close();
+});
+
+test("Eruda left on starts with the page, without opening the panel", async () => {
+  const t = await open(async (context) => {
+    await routeEruda()(context);
+    await context.addInitScript(() => localStorage.setItem("omw_eruda", "1"));
+  });
+  await t.page.waitForFunction(() => window.__erudaInits === 1);
+  assert.equal(await panelVisible(t.page), false);
+  await t.context.close();
+});
+
+test("typing in Eruda stays in Eruda and never reaches the engine", async () => {
+  const t = await open(routeEruda());
+  await shortcut(t.page);
+  await t.page.getByRole("button", { name: "Eruda: off" }).click();
+  await t.page.getByRole("button", { name: "Eruda: on" }).waitFor();
+  await t.page.keyboard.press("Escape");
+  const input = t.page.locator("#fake-eruda-input");
+  await input.click();
+  const before = await t.page.evaluate(() => window.__engineKeys.length);
+  await t.page.keyboard.type("1+1");
+  assert.equal(await input.inputValue(), "1+1");
+  assert.equal(await t.page.evaluate(() => document.activeElement.id), "fake-eruda-input");
+  await t.page.keyboard.press("Enter");
+  assert.equal(await t.page.evaluate(() => window.__erudaRan), "1+1");
+  assert.equal(await t.page.evaluate(() => window.__engineKeys.length), before);
+  await t.context.close();
+});
+
+test("Eruda that cannot load says so and stays off", async () => {
+  const t = await open(routeEruda(false));
+  await shortcut(t.page);
+  await t.page.getByRole("button", { name: "Eruda: off" }).click();
+  await t.page.getByText("Couldn't load Eruda. Check your connection and try again.").waitFor();
+  await t.page.getByRole("button", { name: "Eruda: off" }).waitFor();
+  assert.equal(await t.page.evaluate(() => localStorage.getItem("omw_eruda")), null);
   await t.context.close();
 });

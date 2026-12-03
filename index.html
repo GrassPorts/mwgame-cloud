@@ -314,6 +314,7 @@
         window.addEventListener(
           "keydown",
           function (e) {
+            if (e.omwUiKey) return; // typed into the save panel or Eruda
             var mod = e.ctrlKey || e.metaKey;
             if (
               e.key === "Tab" ||

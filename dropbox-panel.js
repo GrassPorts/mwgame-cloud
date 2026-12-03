@@ -40,6 +40,12 @@
     return "Idle";
   }
 
+  // Eruda: an in-page devtools console, for browsers where the real DevTools are unavailable.
+  // Loaded from the CDN only when turned on; jsDelivr sends CORS and CORP headers, so it loads under
+  // the page's cross-origin isolation. Pinned: a floating version could change under the page.
+  var ERUDA_SRC = "https://cdn.jsdelivr.net/npm/eruda@3.4.3/eruda.min.js";
+  var ERUDA_KEY = "omw_eruda";
+
   function mountDropboxPanel(sync, opts) {
     var canvas = opts && opts.canvas;
     var Core = root.DbxCore;
@@ -58,7 +64,80 @@
       fallbackUrl = null,
       held = new Set(),
       toastTimer = null,
-      fadeTimer = null;
+      fadeTimer = null,
+      erudaHost = null, // Eruda's container while it is on
+      erudaLoad = null, // the script load, shared by every toggle
+      erudaBusy = false,
+      erudaError = "";
+
+    function erudaWanted() {
+      try {
+        return localStorage.getItem(ERUDA_KEY) === "1";
+      } catch (e) {
+        return false;
+      }
+    }
+    function erudaRemember(on) {
+      try {
+        if (on) localStorage.setItem(ERUDA_KEY, "1");
+        else localStorage.removeItem(ERUDA_KEY);
+      } catch (e) {}
+    }
+    function loadEruda() {
+      if (root.eruda) return Promise.resolve(root.eruda);
+      if (!erudaLoad)
+        erudaLoad = new Promise(function (resolve, reject) {
+          var s = document.createElement("script");
+          s.src = ERUDA_SRC;
+          s.crossOrigin = "anonymous";
+          s.onload = function () {
+            root.eruda ? resolve(root.eruda) : reject(new Error("no eruda"));
+          };
+          s.onerror = function () {
+            s.remove();
+            erudaLoad = null; // let a later toggle try again
+            reject(new Error("load failed"));
+          };
+          document.head.appendChild(s);
+        });
+      return erudaLoad;
+    }
+    function erudaOn() {
+      erudaRemember(true);
+      erudaError = "";
+      if (erudaHost) return Promise.resolve();
+      erudaBusy = true;
+      return loadEruda().then(
+        function (eruda) {
+          erudaBusy = false;
+          if (erudaHost || !erudaWanted()) return; // turned off again while loading
+          erudaHost = el("div", { id: "omw-eruda" });
+          isolateKeys(erudaHost);
+          document.body.appendChild(erudaHost);
+          eruda.init({ container: erudaHost });
+        },
+        function () {
+          erudaBusy = false;
+          erudaRemember(false);
+          erudaError = "Couldn't load Eruda. Check your connection and try again.";
+        },
+      );
+    }
+    function erudaOff() {
+      erudaRemember(false);
+      erudaError = "";
+      if (!erudaHost) return;
+      try {
+        root.eruda.destroy();
+      } catch (e) {}
+      erudaHost.remove();
+      erudaHost = null;
+    }
+    function toggleEruda() {
+      if (erudaHost || erudaWanted()) erudaOff();
+      else erudaOn().then(render);
+      render();
+    }
 
     function render() {
       var keepInput = panel.querySelector("input");
@@ -124,6 +203,20 @@
               : "Auto-sync is off: saves only move when you press Upload or Download.",
           }),
         );
+      }
+      if (!pending) {
+        panel.appendChild(
+          el("div", { class: "row" }, [
+            el("button", {
+              type: "button",
+              text: "Eruda: " + (erudaBusy ? "loading…" : erudaHost ? "on" : "off"),
+              "aria-pressed": erudaHost ? "true" : "false",
+              title: "In-page developer console",
+              on: { click: toggleEruda },
+            }),
+          ]),
+        );
+        if (erudaError) panel.appendChild(el("p", { class: "err", role: "alert", text: erudaError }));
       }
       panel.appendChild(el("p", { class: "hint", text: "Esc or RCtrl+RShift+L to close." }));
     }
@@ -277,18 +370,30 @@
         e.stopImmediatePropagation();
         return;
       }
-      if (!isOpenFlag || !panel.contains(e.target)) return;
-      // Typing in the panel: keep the default action (text entry) but hide it from the engine
-      // and the page's canvas-focus guard.
-      e.stopImmediatePropagation();
-      if (e.type === "keydown" && e.key === "Escape") {
+      var inEruda = erudaHost && erudaHost.contains(e.target);
+      if (!inEruda && (!isOpenFlag || !panel.contains(e.target))) return;
+      // Typing in the panel or Eruda: mark the key so the page's canvas-focus guard leaves it
+      // alone. It still reaches its target (Enter submits, Eruda runs commands); stopAtUi then
+      // stops it bubbling up to the engine's listeners on window.
+      e.omwUiKey = true;
+      if (!inEruda && e.type === "keydown" && e.key === "Escape") {
         e.preventDefault();
         close();
       }
     }
-    ["keydown", "keyup", "keypress"].forEach(function (t) {
+    var KEY_EVENTS = ["keydown", "keyup", "keypress"];
+    function stopAtUi(e) {
+      e.stopPropagation();
+    }
+    function isolateKeys(node) {
+      KEY_EVENTS.forEach(function (t) {
+        node.addEventListener(t, stopAtUi);
+      });
+    }
+    KEY_EVENTS.forEach(function (t) {
       window.addEventListener(t, onKey, true);
     });
+    isolateKeys(panel);
     window.addEventListener("blur", function () {
       held.clear();
     });
@@ -320,6 +425,9 @@
       var typing = a && a.tagName === "INPUT" && panel.contains(a);
       if (isOpenFlag && !typing) render();
     });
+
+    // Left on last time: start with the page, so it can watch the engine boot.
+    if (erudaWanted()) erudaOn();
 
     return {
       open: open,
