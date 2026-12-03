@@ -807,23 +807,30 @@
             // tab. The hop is load-bearing -- running the frame synchronously inside rAF drains SDL's
             // key-event queue before the browser has dispatched the pending keydown, and input dies.
             try {
+              // Exactly one frame is ever in flight: IDLE -> WAITING (one rAF or timeout pending) ->
+              // POSTED (message queued) -> pumpFrame -> IDLE. A second chain would run the engine
+              // twice per display frame, and each hide/show used to add one, so the game got laggier
+              // every time the page lost visibility.
               var mc = new MessageChannel(),
-                scheduled = false,
+                IDLE = 0,
+                WAITING = 1,
+                POSTED = 2,
+                state = IDLE,
+                waitId = 0,
+                waitIsRaf = false,
                 trapped = false;
+              function post() {
+                state = POSTED;
+                mc.port2.postMessage(0);
+              }
               function scheduleNext() {
-                if (scheduled) return;
-                scheduled = true;
-                if (document.hidden)
-                  setTimeout(function () {
-                    mc.port2.postMessage(0);
-                  }, 33);
-                else
-                  requestAnimationFrame(function () {
-                    mc.port2.postMessage(0);
-                  });
+                if (state !== IDLE) return;
+                state = WAITING;
+                waitIsRaf = !document.hidden;
+                waitId = waitIsRaf ? requestAnimationFrame(post) : setTimeout(post, 33);
               }
               function pumpFrame() {
-                scheduled = false;
+                state = IDLE;
                 try {
                   if (Module._omw_pump_frame) Module._omw_pump_frame();
                 } catch (e) {
@@ -836,10 +843,17 @@
                 scheduleNext();
               }
               mc.port1.onmessage = pumpFrame;
+              // rAF never fires in a hidden tab and a 33 ms timeout caps a visible one at 30 fps, so on
+              // a visibility change swap the pending wait for the right kind -- replacing it, never
+              // adding a second one.
               document.addEventListener("visibilitychange", function () {
-                if (document.hidden && scheduled) mc.port2.postMessage(0);
+                if (state !== WAITING) return;
+                if (waitIsRaf) cancelAnimationFrame(waitId);
+                else clearTimeout(waitId);
+                state = IDLE;
+                scheduleNext();
               });
-              mc.port2.postMessage(0);
+              post();
             } catch (e) {
               fatal("frame pump failed: " + e);
             }
