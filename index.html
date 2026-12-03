@@ -610,7 +610,16 @@
           log("[quality] potato mode: forced low-end settings");
         }
 
+        // Engine settings for every quality level. The OpenTES3 engine's load-time mesh cleanup (its
+        // meshfixes.yaml texture remaps and passes) draws vanilla Hlaalu stair rails and trim with a
+        // broken texture: black on some GPUs, wrong yellow stone on others. Off, they draw as in the
+        // previous engine.
+        var ENGINE_CFG = "[Models]\nmesh cleanup = false\n";
+
         function settingsCfg() {
+          return qualityCfg() + ENGINE_CFG;
+        }
+        function qualityCfg() {
           if (isPotato) {
             var base = JSON.parse(JSON.stringify(POTATO));
             base.Video = {

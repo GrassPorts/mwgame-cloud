@@ -163,3 +163,17 @@ test("hiding and showing the page never adds a second frame loop", async (tt) =>
   assert.ok(ratios[1] < 1.2, "engine frames per display frame after 3 hide/show cycles: " + ratios.map((r) => r.toFixed(2)).join(" -> "));
   await t.context.close();
 });
+
+test("the engine's mesh cleanup is off at every quality level (it breaks Hlaalu trim textures)", async () => {
+  for (const quality of ["potato", "mid"]) {
+    const context = await browser.newContext();
+    await routeDropbox(context, createFakeDropbox());
+    await context.addInitScript((q) => localStorage.setItem("omw_quality", q), quality);
+    const page = await context.newPage();
+    await page.goto(srv.base + "/index.html");
+    await page.waitForFunction(() => typeof FS !== "undefined" && FS.analyzePath("/settings.cfg").exists, null, { timeout: 120000 });
+    const cfg = await page.evaluate(() => new TextDecoder().decode(FS.readFile("/settings.cfg")));
+    assert.match(cfg, /\[Models\]\nmesh cleanup = false\n/, quality + " settings.cfg:\n" + cfg);
+    await context.close();
+  }
+});
