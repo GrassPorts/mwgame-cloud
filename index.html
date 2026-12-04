@@ -60,6 +60,7 @@
       <div id="spin"></div>
       <div id="mb">0 MB</div>
     </div>
+    <script src="save-compat.js"></script>
     <script src="dbx-core.js"></script>
     <script src="dropbox-sync.js"></script>
     <script src="dropbox-panel.js"></script>
@@ -766,6 +767,12 @@
                     var release = function () {
                       if (released) return;
                       released = true;
+                      // Saves from newer OpenMW builds (e.g. a phone) -> this engine's format.
+                      try {
+                        if (window.OmwDropbox) window.OmwDropbox.convertLocalSaves();
+                      } catch (e) {
+                        log("[save compat] " + e);
+                      }
                       removeRunDependency("idbfs-load");
                     };
                     if (window.OmwDropbox && window.OmwDropbox.isSignedIn() && window.OmwDropbox.isAuto())

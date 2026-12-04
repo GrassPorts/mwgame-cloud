@@ -435,3 +435,62 @@ test("nothing to do: previews come back empty when both sides match", async () =
   assert.deepEqual(await env.sync.previewUpload(), { send: [], replace: [] });
   assert.deepEqual(await env.sync.previewDownload(), { send: [], replace: [] });
 });
+
+// ---- saves from newer OpenMW builds (e.g. a phone) ----------------------------------------------
+const nodeFs = require("node:fs");
+const nodePath = require("node:path");
+const { upgrade } = require("./fakes/esm-upgrade.js");
+const SC = require("../save-compat.js");
+const V38 = new Uint8Array(nodeFs.readFileSync(nodePath.join(__dirname, "fixtures/web-format38.omwsave")));
+const V41 = new Uint8Array(upgrade(Buffer.from(V38)));
+const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+test("a save from a newer OpenMW is converted as it downloads, and never pushed back", async () => {
+  const env = await signedIn();
+  await env.dbx.put("/saves/N/Phone.omwsave", V41, env.clock.now() - 60000);
+  await env.sync.pull(15000);
+  const local = env.fs.readFile(SAVES + "/N/Phone.omwsave");
+  assert.equal(SC.formatOf(local), 38);
+  assert.ok(sameBytes(local, V38));
+  assert.ok(env.logs.some((l) => /converted N\/Phone\.omwsave from save format 41 to 38/.test(l)));
+  // Dropbox keeps the phone's original; the converted copy isn't a local change.
+  await env.sync.syncNow();
+  assert.equal(env.dbx.countCalls("files/upload"), 0);
+  assert.ok(sameBytes(env.dbx.files.get("/saves/N/Phone.omwsave").bytes, V41));
+  assert.deepEqual(await env.sync.previewUpload(), { send: [], replace: [] });
+});
+
+test("manual Download converts too", async () => {
+  const env = await signedIn();
+  await env.dbx.put("/saves/N/Phone.omwsave", V41, env.clock.now() - 60000);
+  const plan = await env.sync.previewDownload();
+  await env.sync.downloadAll(plan.send);
+  assert.ok(sameBytes(env.fs.readFile(SAVES + "/N/Phone.omwsave"), V38));
+});
+
+test("a newer-format save already on disk is converted at boot, keeping its time and sync state", async () => {
+  const env = await signedIn({ saveCompat: null }); // an older page downloaded it unconverted
+  const t = env.clock.now() - 60000;
+  await env.dbx.put("/saves/N/Phone.omwsave", V41, t);
+  await env.sync.pull(15000);
+  assert.equal(SC.formatOf(env.fs.readFile(SAVES + "/N/Phone.omwsave")), 41);
+
+  const next = makeEnv({ dbx: env.dbx, fs: env.fs, storage: env.storage }); // the new page, same device
+  assert.equal(next.sync.convertLocalSaves(), 1);
+  assert.ok(sameBytes(next.fs.readFile(SAVES + "/N/Phone.omwsave"), V38));
+  assert.equal(sec(next.fs.stat(SAVES + "/N/Phone.omwsave").mtime.getTime()), sec(t));
+  assert.equal(next.persisted, 1);
+  assert.equal(next.sync.convertLocalSaves(), 0); // already done
+  await next.sync.syncNow();
+  assert.equal(next.dbx.countCalls("files/upload"), 0);
+});
+
+test("saves this engine can already read are left alone at boot", async () => {
+  const env = await signedIn();
+  writeLocal(env, "N/text.omwsave", "not really a save");
+  env.fs.mkdirTree(SAVES + "/N");
+  env.fs.writeFile(SAVES + "/N/Mine.omwsave", V38);
+  assert.equal(env.sync.convertLocalSaves(), 0);
+  assert.equal(readLocal(env, "N/text.omwsave"), "not really a save");
+  assert.equal(env.persisted, 0);
+});

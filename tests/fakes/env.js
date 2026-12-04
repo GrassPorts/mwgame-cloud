@@ -64,6 +64,7 @@ function makeEnv(opts = {}) {
     log: (s) => logs.push(s),
     onEvent: (e) => events.push(e),
     requestTimeoutMs: opts.requestTimeoutMs,
+    saveCompat: opts.saveCompat === undefined ? require("../../save-compat.js") : opts.saveCompat,
   });
 
   async function signIn() {

@@ -311,6 +311,72 @@
       }
     }
 
+    // ---- saves from newer OpenMW builds (another device) -----------------------------------------
+    // deps.saveCompat (save-compat.js) rewrites them into the format this engine reads. The
+    // manifest then records the rewritten file, so it isn't mistaken for a local change and pushed
+    // back over the original.
+    function isSave(rel) {
+      return /\.omwsave$/i.test(rel);
+    }
+    function compat(rel, bytes) {
+      if (!deps.saveCompat || !isSave(rel)) return bytes;
+      try {
+        var out = deps.saveCompat.downgrade(bytes);
+        if (!out) return bytes;
+        log("converted " + rel + " from save format " + deps.saveCompat.formatOf(bytes) + " to " + deps.saveCompat.TARGET);
+        return out;
+      } catch (e) {
+        log("can't convert " + rel + ": " + (e && e.message ? e.message : e));
+        return bytes;
+      }
+    }
+    function readHead(p) {
+      var fs = deps.fs;
+      if (!fs.open || !fs.read || !fs.close) return fs.readFile(p);
+      var stream = fs.open(p, "r");
+      try {
+        var b = new Uint8Array(32);
+        return b.subarray(0, fs.read(stream, b, 0, b.length, 0));
+      } finally {
+        fs.close(stream);
+      }
+    }
+    // Converts saves already on disk (e.g. downloaded before this page could convert them).
+    // Returns how many were converted. Synchronous: runs at boot, before the engine lists saves.
+    function convertLocalSaves() {
+      var sc = deps.saveCompat;
+      if (!sc || !deps.fs) return 0;
+      var local = walkLocal(),
+        manifest = getManifest(),
+        n = 0,
+        touched = false;
+      Object.keys(local).forEach(function (rel) {
+        if (!isSave(rel)) return;
+        var p = dir() + "/" + rel,
+          before = local[rel];
+        try {
+          var ver = sc.formatOf(readHead(p));
+          if (ver === null || ver <= sc.TARGET) return;
+          var bytes = deps.fs.readFile(p),
+            out = compat(rel, bytes);
+          if (out === bytes) return;
+          deps.fs.writeFile(p, out);
+          deps.fs.utime(p, before.mtime, before.mtime);
+          n++;
+          var m = manifest[rel];
+          if (m && same(before, m)) {
+            m.size = out.length;
+            touched = true;
+          }
+        } catch (e) {
+          log("can't convert " + rel + ": " + (e && e.message ? e.message : e));
+        }
+      });
+      if (touched && isSignedIn()) writeJson(deps.storage, K_MANIFEST, manifest);
+      if (n) deps.persist();
+      return n;
+    }
+
     // `expect` is the local file as the plan saw it (undefined if absent). If the engine wrote the
     // file since, the player's newer save wins: skip, and the next sync sorts it out.
     // Metadata comes from the listing, not the Dropbox-API-Result header (a service worker that
@@ -318,7 +384,7 @@
     async function download(rel, remote, expect, save, manifest) {
       var r = await call("content", "files/download", { arg: { path: REMOTE_ROOT + "/" + rel } });
       if (!r.ok) throw new Error("download " + rel + ": HTTP " + r.status);
-      var bytes = new Uint8Array(await r.arrayBuffer());
+      var bytes = compat(rel, new Uint8Array(await r.arrayBuffer()));
       if (!same(statLocal(rel), expect)) {
         log("not overwriting " + rel + ": it changed while downloading");
         return false;
@@ -645,6 +711,7 @@
       previewDownload: previewDownload,
       uploadAll: uploadAll,
       downloadAll: downloadAll,
+      convertLocalSaves: convertLocalSaves,
     };
   }
 
@@ -714,6 +781,7 @@
     onEvent: function (e) {
       window.dispatchEvent(new CustomEvent("omw-dbx", { detail: e }));
     },
+    saveCompat: root.OmwSaveCompat || null,
   };
   // Emscripten's FS global appears once openmw.js has loaded; read it at call time.
   Object.defineProperty(deps, "fs", { get: function () { return window.FS; } });
